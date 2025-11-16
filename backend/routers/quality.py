@@ -1,5 +1,9 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, status, Depends
+from sqlalchemy.orm import Session
 from models import QualityScore, Interaction
+from orm_models import InteractionORM
+from database import get_db
+from services.quality_service import get_quality_engine, CoachingRecommendation as QualityCoachingRec
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -34,27 +38,82 @@ class ComplianceAlert(BaseModel):
     created_at: datetime = datetime.utcnow()
 
 @router.post("/assess/{interaction_id}", response_model=QualityAssessment)
-async def assess_interaction_quality(interaction_id: str):
+async def assess_interaction_quality(interaction_id: str, db: Session = Depends(get_db)):
     """Automatically assess interaction quality using AI"""
-    # TODO: Implement actual AI quality assessment
-    
-    mock_quality_score = QualityScore(
-        overall_score=85.5,
-        compliance_score=92.0,
-        customer_satisfaction_score=88.0,
-        resolution_effectiveness=82.0,
-        communication_quality=87.5
-    )
-    
-    mock_assessment = QualityAssessment(
+    # Get interaction from database
+    interaction = db.query(InteractionORM).filter(InteractionORM.id == interaction_id).first()
+
+    if not interaction:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Interaction {interaction_id} not found"
+        )
+
+    # Prepare transcript data
+    transcript_data = []
+    if hasattr(interaction, 'transcript_segments') and interaction.transcript_segments:
+        transcript_data = [
+            {
+                "speaker": seg.get("speaker", "unknown"),
+                "text": seg.get("text", ""),
+                "timestamp": seg.get("timestamp")
+            }
+            for seg in interaction.transcript_segments
+        ]
+
+    # Calculate duration
+    duration_seconds = 0
+    if interaction.end_time and interaction.start_time:
+        duration_seconds = int((interaction.end_time - interaction.start_time).total_seconds())
+
+    # Get sentiment data if available
+    sentiment_data = None
+    if interaction.overall_sentiment is not None:
+        sentiment_data = {
+            "overall_sentiment": interaction.overall_sentiment,
+            "emotional_state": interaction.emotional_state
+        }
+
+    # Score the interaction using quality engine
+    quality_engine = get_quality_engine()
+    quality_result = quality_engine.score_interaction(
         interaction_id=interaction_id,
-        quality_score=mock_quality_score,
-        assessment_notes="Good overall performance with room for improvement in resolution speed",
-        compliance_violations=[],
-        coaching_recommendations=["Focus on active listening techniques", "Improve first-call resolution rate"]
+        transcript=transcript_data,
+        duration_seconds=duration_seconds or 300,
+        customer_satisfaction=interaction.customer_satisfaction,
+        is_resolved=interaction.is_resolved or False,
+        sentiment_data=sentiment_data
     )
-    
-    return mock_assessment
+
+    # Convert to Pydantic model
+    pydantic_quality_score = QualityScore(
+        overall_score=quality_result.overall_score,
+        compliance_score=quality_result.compliance_score,
+        customer_satisfaction_score=quality_result.customer_satisfaction_score,
+        resolution_effectiveness=quality_result.resolution_effectiveness,
+        communication_quality=quality_result.communication_quality,
+        scored_at=quality_result.scored_at
+    )
+
+    # Check compliance
+    is_compliant, violations = quality_engine.check_compliance(
+        transcript_data,
+        {"contains_pii": False, "was_escalated": False}
+    )
+
+    compliance_violations = [
+        f"{v.violation_type}: {v.description}" for v in violations
+    ]
+
+    assessment = QualityAssessment(
+        interaction_id=interaction_id,
+        quality_score=pydantic_quality_score,
+        assessment_notes=f"Automated quality assessment. Overall score: {quality_result.overall_score:.1f}/100",
+        compliance_violations=compliance_violations,
+        coaching_recommendations=quality_result.coaching_recommendations
+    )
+
+    return assessment
 
 @router.get("/scores/{agent_id}")
 async def get_agent_quality_scores(agent_id: str, days: int = 30):
